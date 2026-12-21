@@ -1,6 +1,9 @@
 package main
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // JSONRPCRequest represents a JSON-RPC 2.0 request.
 type JSONRPCRequest struct {
@@ -10,43 +13,39 @@ type JSONRPCRequest struct {
 	Params  []interface{} `json:"params"`
 }
 
-// JSONRPCResponse represents a JSON-RPC 2.0 response.
-type JSONRPCResponse struct {
-	JSONRPC string      `json:"jsonrpc"`
-	ID      string      `json:"id"`
-	Result  interface{} `json:"result"`
-	Error   interface{} `json:"error"`
-}
-
-type WebsocketMessage struct {
-	JSONRPC string          `json:"jsonrpc,omitempty"`
-	ID      string          `json:"id,omitempty"`
+// JSONRPCMessage is anything the server can send us: either a response to one
+// of our requests (has an id) or a notification such as collection_update
+// (has a method, no id).
+type JSONRPCMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method,omitempty"`
 	Params  json.RawMessage `json:"params,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
-	Error   interface{}     `json:"error,omitempty"`
+	Error   *RPCError       `json:"error,omitempty"`
 }
 
-type CollectionUpdateParams struct {
-	Collection string     `json:"collection"`
-	Fields     *JobFields `json:"fields,omitempty"`
+// RPCError is a JSON-RPC 2.0 error object. TrueNAS puts details (reason,
+// trace, extra validation errors) into Data.
+type RPCError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
-type JobFields struct {
-	ID         int64           `json:"id"`
-	Method     string          `json:"method"`
-	MessageIDs []string        `json:"message_ids,omitempty"`
-	Progress   JobProgress     `json:"progress"`
-	State      string          `json:"state"`
-	Result     json.RawMessage `json:"result"`
-	Error      interface{}     `json:"error"`
-	Exception  string          `json:"exception"`
-	Abortable  bool            `json:"abortable"`
-	Timeout    int             `json:"timeout"`
-	Username   string          `json:"username"`
+func (e *RPCError) Error() string {
+	var data struct {
+		Reason string `json:"reason"`
+	}
+	if len(e.Data) > 0 && json.Unmarshal(e.Data, &data) == nil && data.Reason != "" {
+		return fmt.Sprintf("%s (code %d): %s", e.Message, e.Code, data.Reason)
+	}
+	return fmt.Sprintf("%s (code %d)", e.Message, e.Code)
 }
 
-type JobProgress struct {
-	Percent     float64 `json:"percent"`
-	Description string  `json:"description"`
+// Certificate holds the subset of a TrueNAS CertificateEntry we care about.
+type Certificate struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Certificate string `json:"certificate"`
 }

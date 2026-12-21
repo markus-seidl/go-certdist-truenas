@@ -1,0 +1,19 @@
+image = "ubuntu:26.10"
+user = "ubuntu:ubuntu"
+cpus = 2
+entrypoint = ["/bin/bash"]
+memory = 4096
+net = true
+
+[dev]
+volumes = [
+    "../..:/workspace",
+    # persist opencode config
+    "./config:/home/ubuntu/.config",
+    "./local:/home/ubuntu/.local",
+]
+
+init = [
+    "chmod +x /workspace/tools/vm/install.sh",
+    "/workspace/tools/vm/install.sh"
+]

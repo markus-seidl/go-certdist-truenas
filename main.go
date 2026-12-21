@@ -1,15 +1,18 @@
 package main
 
 import (
-	"context"
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -19,60 +22,66 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const (
+	// certNamePrefix is the prefix of all certificates managed by this tool.
+	// Every import gets a unique, timestamped name so that the new certificate
+	// can be created and activated before the old one is removed.
+	certNamePrefix = "go-certdist"
+
+	// callTimeout bounds a single API call, including job execution time
+	// (job methods only answer once the job has finished).
+	callTimeout = 5 * time.Minute
+)
+
 func main() {
-	// Setup zerolog
 	InitLogger()
 
-	// Define command-line flags for certificate and key paths
-	truenasURL := flag.String("truenas_url", os.Getenv("TRUENAS_URL"), "TrueNAS WebSocket URL (e.g., ws://truenas.local/websocket)")
+	truenasURL := flag.String("truenas_url", os.Getenv("TRUENAS_URL"), "TrueNAS URL (e.g., https://truenas.local)")
 	truenasAPIKey := flag.String("api_key", os.Getenv("TRUENAS_API_KEY"), "TrueNAS API Key")
 	certPath := flag.String("cert", "", "Path to the fullchain.pem certificate file")
 	keyPath := flag.String("key", "", "Path to the privkey.pem file")
+	debug := flag.Bool("debug", false, "Enable debug logging (logs API traffic, secrets redacted)")
 	flag.Parse()
 
+	if *debug {
+		zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	}
+
 	if *certPath == "" || *keyPath == "" {
-		log.Fatal().Msg("TRUENAS_URL and TRUENAS_API_KEY environment variables must be set.")
+		log.Fatal().Msg("-cert and -key must be set.")
+	}
+	if *truenasURL == "" || *truenasAPIKey == "" {
+		log.Fatal().Msg("TRUENAS_URL and TRUENAS_API_KEY environment variables (or -truenas_url / -api_key) must be set.")
 	}
 
 	log.Info().
 		Str("certPath", *certPath).
 		Str("keyPath", *keyPath).
+		Str("truenasURL", *truenasURL).
 		Msg("Configuration loaded")
 
-	if *truenasURL == "" || *truenasAPIKey == "" {
-		log.Fatal().Msg("TRUENAS_URL and TRUENAS_API_KEY environment variables must be set.")
-	}
-
-	log.Info().
-		Str("truenasURL", *truenasURL).
-		Msg("TrueNAS URL loaded")
-
-	// Read certificate and key files
 	cert, err := os.ReadFile(*certPath)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to read certificate file")
 	}
-
 	key, err := os.ReadFile(*keyPath)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to read private key file")
 	}
-
 	log.Info().Msg("Successfully read certificate and key files.")
 
-	// Implement WebSocket connection and API call
 	conn, err := newTrueNASClient(*truenasURL, *truenasAPIKey)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to connect to TrueNAS")
 	}
-	defer func(conn TrueNASConnection) {
-		err := conn.Close()
-		if err != nil {
-			log.Fatal().Err(err).Msg("Can't close TrueNAS connection.")
-		}
-	}(conn)
 
-	updateCertificate(conn, string(cert), string(key))
+	err = updateCertificate(conn, string(cert), string(key))
+	if cerr := conn.Close(); cerr != nil {
+		log.Warn().Err(cerr).Msg("Can't close TrueNAS connection.")
+	}
+	if err != nil {
+		log.Fatal().Err(err).Msg("Certificate update failed")
+	}
 }
 
 func InitLogger() {
@@ -91,414 +100,280 @@ func InitLogger() {
 			if !ok {
 				return ""
 			}
-			// Shorten the file path to just the filename and line number.
-			short := filepath.Base(s)
-			return short
+			return filepath.Base(s)
 		}
 	})
 
 	log.Logger = log.Output(consoleWriter).With().Caller().Logger()
-	//zerolog.SetGlobalLevel(zerolog.InfoLevel)
+	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 }
 
-func updateCertificate(conn TrueNASConnection, cert, key string) {
-	// Check current UI certificate
+// updateCertificate imports the certificate, activates it for the UI and then
+// removes certificates previously imported by this tool.
+//
+// The order (create -> switch -> delete) means the UI always points at a valid
+// certificate, even if any step fails, and no assumption is made about the
+// ID of the TrueNAS default certificate.
+func updateCertificate(conn TrueNASConnection, cert, key string) error {
 	currentCertID, err := getCurrentUICertificateID(conn)
 	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to get current UI certificate")
+		return fmt.Errorf("failed to get current UI certificate: %w", err)
 	}
 
-	// Find our certificate if it exists
-	certID, err := findCertificateID(conn, "go-certdist")
+	managed, err := queryManagedCertificates(conn)
 	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to query for certificate")
+		return fmt.Errorf("failed to query certificates: %w", err)
 	}
 
-	// If the current UI certificate is our cert, switch to default first
-	if certID != -1 && currentCertID == certID {
-		log.Info().Msg("Current UI certificate is the one we want to update, switching to default certificate...")
-		if err := setUICertificate(conn, 1); err != nil { // 1 is typically the default TrueNAS certificate
-			log.Fatal().Err(err).Msg("Failed to switch to default certificate")
+	// Nothing to do if the UI already uses exactly this certificate. This keeps
+	// the container start-up run from restarting the UI every time.
+	for _, c := range managed {
+		if c.ID == currentCertID && sameLeafCertificate(c.Certificate, cert) {
+			log.Info().Int64("id", c.ID).Str("name", c.Name).Msg("UI already uses this certificate, nothing to do.")
+			return nil
 		}
 	}
 
-	// Delete the old certificate if it exists
-	if certID != -1 {
-		if err := deleteCertificate(conn, "go-certdist", certID); err != nil {
-			log.Fatal().Err(err).Msg("Failed to delete old certificate")
+	newName := fmt.Sprintf("%s-%s", certNamePrefix, time.Now().UTC().Format("20060102-150405"))
+	newCert, err := createCertificate(conn, newName, cert, key)
+	if err != nil {
+		return fmt.Errorf("failed to create new certificate: %w", err)
+	}
+
+	if err := setUICertificate(conn, newCert.ID); err != nil {
+		// Don't leave an orphaned certificate behind.
+		if derr := deleteCertificate(conn, *newCert); derr != nil {
+			log.Warn().Err(derr).Msg("Failed to clean up newly created certificate")
+		}
+		return fmt.Errorf("failed to set UI certificate: %w", err)
+	}
+
+	// Remove older certificates created by this tool. Failure is not fatal:
+	// the certificate may still be used by another service (FTP, S3, apps, ...).
+	for _, c := range managed {
+		if c.ID == newCert.ID {
+			continue
+		}
+		if err := deleteCertificate(conn, c); err != nil {
+			log.Warn().Err(err).Int64("id", c.ID).Str("name", c.Name).
+				Msg("Could not delete old certificate (still in use by another service?), leaving it in place")
 		}
 	}
 
-	// Create the new certificate
-	if err := createCertificate(conn, "go-certdist", cert, key); err != nil {
-		log.Fatal().Err(err).Msg("Failed to create new certificate")
-	}
-
-	// Get the new certificate ID
-	newCertID, err := findCertificateID(conn, "go-certdist")
-	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to find new certificate")
-	}
-
-	// Set the UI to use the new certificate
-	if err := setUICertificate(conn, newCertID); err != nil {
-		log.Fatal().Err(err).Msg("Failed to set UI certificate")
+	// Must be last: the restart aborts all HTTP connections, including ours
+	// when connected through the web UI.
+	if err := restartUI(conn); err != nil {
+		return fmt.Errorf("failed to restart TrueNAS UI: %w", err)
 	}
 
 	log.Info().Msg("Certificate update process completed successfully.")
-
-	// Restart the UI to apply the new certificate
-	if err := restartUI(conn); err != nil {
-		log.Fatal().Err(err).Msg("Failed to restart TrueNAS UI")
-	}
+	return nil
 }
 
-// getCurrentUICertificateID returns the ID of the current UI certificate
-func getCurrentUICertificateID(conn TrueNASConnection) (int64, error) {
+// sameLeafCertificate compares the first certificate of two PEM bundles.
+func sameLeafCertificate(a, b string) bool {
+	blockA, _ := pem.Decode([]byte(a))
+	blockB, _ := pem.Decode([]byte(b))
+	if blockA == nil || blockB == nil {
+		return false
+	}
+	return bytes.Equal(blockA.Bytes, blockB.Bytes)
+}
+
+func newTrueNASClient(truenasURL, apiKey string) (TrueNASConnection, error) {
+	u, err := url.Parse(truenasURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid TrueNAS URL: %w", err)
+	}
+
+	var wsScheme string
+	switch strings.ToLower(u.Scheme) {
+	case "https", "wss":
+		wsScheme = "wss"
+	case "http", "ws":
+		wsScheme = "ws"
+		log.Warn().Msg("Using an unencrypted connection: the API key is sent in plain text. " +
+			"TrueNAS may revoke API keys used over insecure transport. Use https://.")
+	default:
+		return nil, fmt.Errorf("unsupported URL scheme %q (use https://)", u.Scheme)
+	}
+	wsURL := fmt.Sprintf("%s://%s/api/current", wsScheme, u.Host)
+	log.Info().Str("url", wsURL).Msg("Connecting to WebSocket")
+
+	// Copy the default dialer instead of mutating the global one. TLS
+	// verification is skipped because the certificate being replaced may be
+	// expired or self-signed.
+	dialer := *websocket.DefaultDialer
+	dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	dialer.HandshakeTimeout = 30 * time.Second
+
+	header := http.Header{}
+	header.Add("Origin", fmt.Sprintf("%s://%s", u.Scheme, u.Host))
+
+	wsConn, _, err := dialer.Dial(wsURL, header)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to TrueNAS WebSocket: %w", err)
+	}
+	tnc := &WebsocketTrueNASConnection{Conn: wsConn}
+
+	// auth.login_with_api_key is deprecated (removed in v28) but still
+	// available in 25.10. It returns a boolean, not an error, on bad keys.
+	result, err := call(tnc, "auth.login_with_api_key", apiKey)
+	if err != nil {
+		_ = tnc.Close()
+		return nil, fmt.Errorf("authentication request failed: %w", err)
+	}
+	var ok bool
+	if err := json.Unmarshal(result, &ok); err != nil || !ok {
+		_ = tnc.Close()
+		return nil, errors.New("authentication failed: API key rejected")
+	}
+
+	log.Info().Msg("Successfully connected and authenticated with TrueNAS.")
+	return tnc, nil
+}
+
+// call sends a JSON-RPC request and waits for the response with the matching
+// ID. Notifications (e.g. collection_update for job progress) and responses to
+// other requests are skipped. For job methods TrueNAS only sends the response
+// after the job has finished, with the job's result, so no polling is needed.
+func call(conn TrueNASConnection, method string, params ...interface{}) (json.RawMessage, error) {
+	if params == nil {
+		params = []interface{}{}
+	}
 	req := JSONRPCRequest{
 		JSONRPC: "2.0",
 		ID:      uuid.New().String(),
-		Method:  "system.general.config",
-		Params:  []interface{}{},
+		Method:  method,
+		Params:  params,
+	}
+	wantID, _ := json.Marshal(req.ID)
+
+	if err := conn.SetReadDeadline(time.Now().Add(callTimeout)); err != nil {
+		return nil, fmt.Errorf("failed to set read deadline: %w", err)
+	}
+	defer conn.SetReadDeadline(time.Time{})
+
+	if err := conn.WriteJSON(req); err != nil {
+		return nil, fmt.Errorf("failed to send request '%s': %w", method, err)
 	}
 
-	result, err := callAndWait(conn, req)
+	for {
+		var msg JSONRPCMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			return nil, fmt.Errorf("error reading response for '%s': %w", method, err)
+		}
+
+		if len(msg.ID) == 0 || string(msg.ID) == "null" {
+			if msg.Error != nil {
+				// An error without an id means the server could not parse/route our request.
+				return nil, fmt.Errorf("'%s': %w", method, msg.Error)
+			}
+			log.Debug().Str("method", msg.Method).Msg("Skipping notification")
+			continue
+		}
+		if !bytes.Equal(msg.ID, wantID) {
+			log.Debug().RawJSON("id", msg.ID).Msg("Skipping response for another request")
+			continue
+		}
+
+		if msg.Error != nil {
+			return nil, fmt.Errorf("'%s': %w", method, msg.Error)
+		}
+		return msg.Result, nil
+	}
+}
+
+// getCurrentUICertificateID returns the ID of the current UI certificate, or -1 if none is set.
+func getCurrentUICertificateID(conn TrueNASConnection) (int64, error) {
+	result, err := call(conn, "system.general.config")
 	if err != nil {
-		return -1, fmt.Errorf("failed to get system general config: %w", err)
+		return -1, err
 	}
 
 	var config struct {
-		UICertificate struct {
+		UICertificate *struct {
 			ID int64 `json:"id"`
 		} `json:"ui_certificate"`
 	}
 	if err := json.Unmarshal(result, &config); err != nil {
 		return -1, fmt.Errorf("failed to unmarshal system config: %w", err)
 	}
-
+	if config.UICertificate == nil {
+		return -1, nil
+	}
 	return config.UICertificate.ID, nil
 }
 
-func newTrueNASClient(truenasURL, apiKey string) (TrueNASConnection, error) {
-	// Construct WebSocket URL
-	u, err := url.Parse(truenasURL)
+// queryManagedCertificates returns all certificates whose name starts with
+// certNamePrefix (this includes the legacy fixed name "go-certdist").
+func queryManagedCertificates(conn TrueNASConnection) ([]Certificate, error) {
+	result, err := call(conn, "certificate.query",
+		[]interface{}{[]interface{}{"name", "^", certNamePrefix}})
 	if err != nil {
-		return nil, fmt.Errorf("invalid TrueNAS URL: %w", err)
+		return nil, err
 	}
 
-	wsScheme := "ws"
-	if u.Scheme == "https" {
-		wsScheme = "wss"
+	var certs []Certificate
+	if err := json.Unmarshal(result, &certs); err != nil {
+		return nil, fmt.Errorf("unexpected format for certificate query result: %w", err)
 	}
-	wsURL := fmt.Sprintf("%s://%s/api/current", wsScheme, u.Host)
-	log.Info().Str("url", wsURL).Msg("Connecting to WebSocket")
-
-	// Configure dialer to skip TLS verification
-	dialer := websocket.DefaultDialer
-	dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-
-	// Add Origin header
-	header := http.Header{}
-	header.Add("Origin", truenasURL)
-
-	// Establish WebSocket connection
-	conn, _, err := dialer.Dial(wsURL, header)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to TrueNAS WebSocket: %w", err)
+	for _, c := range certs {
+		log.Info().Int64("id", c.ID).Str("name", c.Name).Msg("Found managed certificate")
 	}
-	// Wrap the connection
-	tnc := &WebsocketTrueNASConnection{Conn: conn}
-
-	// Authenticate
-	loginReq := JSONRPCRequest{
-		JSONRPC: "2.0",
-		ID:      uuid.New().String(),
-		Method:  "auth.login_with_api_key",
-		Params:  []interface{}{apiKey},
-	}
-
-	if err := tnc.WriteJSON(loginReq); err != nil {
-		return nil, fmt.Errorf("failed to send authentication request: %w", err)
-	}
-
-	var loginResp JSONRPCResponse
-	if err := tnc.ReadJSON(&loginResp); err != nil {
-		return nil, fmt.Errorf("failed to read authentication response: %w", err)
-	}
-
-	if loginResp.Error != nil {
-		return nil, fmt.Errorf("authentication failed: %v", loginResp.Error)
-	}
-
-	log.Info().Msg("Successfully connected and authenticated with TrueNAS.")
-	// No subscription needed, we'll use direct job status queries
-
-	return tnc, nil
+	return certs, nil
 }
 
-func findCertificateID(conn TrueNASConnection, name string) (int64, error) {
-	queryReq := JSONRPCRequest{
-		JSONRPC: "2.0",
-		ID:      uuid.New().String(),
-		Method:  "certificate.query",
-		Params:  []interface{}{[]interface{}{[]string{"name", "=", name}}},
-	}
-
-	if err := conn.WriteJSON(queryReq); err != nil {
-		return -1, fmt.Errorf("failed to send certificate query request: %w", err)
-	}
-
-	var queryResp JSONRPCResponse
-	if err := conn.ReadJSON(&queryResp); err != nil {
-		return -1, fmt.Errorf("failed to read certificate query response: %w", err)
-	}
-
-	if queryResp.Error != nil {
-		return -1, fmt.Errorf("certificate query failed: %v", queryResp.Error)
-	}
-
-	results, ok := queryResp.Result.([]interface{})
-	if !ok {
-		return -1, fmt.Errorf("unexpected format for certificate query result")
-	}
-
-	if len(results) == 0 {
-		log.Info().Str("name", name).Msg("No certificate with given name found.")
-		return -1, nil // Not found is not an error
-	}
-
-	certData, ok := results[0].(map[string]interface{})
-	if !ok {
-		return -1, fmt.Errorf("unexpected format for certificate data")
-	}
-
-	certIDFloat, ok := certData["id"].(float64)
-	if !ok {
-		return -1, fmt.Errorf("could not find ID for certificate '%s'", name)
-	}
-
-	log.Info().Str("name", name).Int64("id", int64(certIDFloat)).Msg("Found existing certificate")
-	return int64(certIDFloat), nil
-}
-
-// getJobStatus queries the status of a specific job
-func getJobStatus(conn TrueNASConnection, jobID int64) (*JobFields, error) {
-	req := JSONRPCRequest{
-		JSONRPC: "2.0",
-		ID:      uuid.New().String(),
-		Method:  "core.get_jobs",
-		Params: []interface{}{
-			[]interface{}{[]interface{}{"id", "=", jobID}},
-		},
-	}
-
-	if err := conn.WriteJSON(req); err != nil {
-		return nil, fmt.Errorf("failed to send job status request: %w", err)
-	}
-
-	var resp JSONRPCResponse
-	if err := conn.ReadJSON(&resp); err != nil {
-		return nil, fmt.Errorf("failed to read job status response: %w", err)
-	}
-
-	if resp.Error != nil {
-		return nil, fmt.Errorf("error getting job status: %v", resp.Error)
-	}
-
-	// Handle different response formats
-	var job JobFields
-	switch v := resp.Result.(type) {
-	case []interface{}:
-		if len(v) == 0 {
-			return nil, fmt.Errorf("job %d not found", jobID)
-		}
-		// Convert the first item to JSON and then unmarshal to JobFields
-		jobData, err := json.Marshal(v[0])
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal job data: %w", err)
-		}
-		if err := json.Unmarshal(jobData, &job); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal job data: %w", err)
-		}
-	case map[string]interface{}:
-		// Directly unmarshal if it's a single job object
-		jobData, err := json.Marshal(v)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal job data: %w", err)
-		}
-		if err := json.Unmarshal(jobData, &job); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal job data: %w", err)
-		}
-	default:
-		return nil, fmt.Errorf("unexpected job data format: %T", v)
-	}
-
-	return &job, nil
-}
-
-// waitForJobCompletion waits for a job to complete
-func waitForJobCompletion(conn TrueNASConnection, jobID int64, timeout time.Duration) (*JobFields, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("timed out waiting for job %d to complete", jobID)
-		case <-ticker.C:
-			job, err := getJobStatus(conn, jobID)
-			if err != nil {
-				return nil, err
-			}
-
-			switch job.State {
-			case "SUCCESS":
-				return job, nil
-			case "FAILED":
-				errorMsg := "unknown error"
-				if job.Error != nil {
-					errorMsg = fmt.Sprintf("%v", job.Error)
-				} else if job.Exception != "" {
-					errorMsg = job.Exception
-				}
-				return nil, fmt.Errorf("job %d failed: %s", jobID, errorMsg)
-			case "ABORTED":
-				return nil, fmt.Errorf("job %d was aborted", jobID)
-			}
-
-			log.Debug().
-				Int64("jobID", job.ID).
-				Str("method", job.Method).
-				Str("state", job.State).
-				Int("progress", int(job.Progress.Percent)).
-				Str("description", job.Progress.Description).
-				Msg("Job status update")
-		}
-	}
-}
-
-func callAndWait(conn TrueNASConnection, req JSONRPCRequest) (json.RawMessage, error) {
-	if err := conn.WriteJSON(req); err != nil {
-		return nil, fmt.Errorf("failed to send request '%s': %w", req.Method, err)
-	}
-
-	reqId := req.ID
-
-	// For the initial response
-	var resp JSONRPCResponse
-	if err := conn.ReadJSON(&resp); err != nil {
-		return nil, fmt.Errorf("error reading response: %w", err)
-	}
-	log.Debug().Str("reqId", reqId).Msg("Initial response received")
-
-	// If the response has an error, return it
-	if resp.Error != nil {
-		return nil, fmt.Errorf("error in response: %v", resp.Error)
-	}
-
-	// If the response contains a job ID, wait for it to complete
-	var jobID int64
-	if id, ok := resp.Result.(float64); ok {
-		jobID = int64(id)
-	}
-
-	if jobID > 0 {
-		job, err := waitForJobCompletion(conn, jobID, 5*time.Minute)
-		if err != nil {
-			return nil, fmt.Errorf("error waiting for job %d: %w", jobID, err)
-		}
-		return job.Result, nil
-	}
-
-	// If no job ID, return the raw result
-	result, err := json.Marshal(resp.Result)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal result: %w", err)
-	}
-	return result, nil
-}
-
-func deleteCertificate(conn TrueNASConnection, name string, certID int64) error {
-	log.Info().Str("name", name).Int64("id", certID).Msg("Deleting certificate")
-	deleteReq := JSONRPCRequest{
-		JSONRPC: "2.0",
-		ID:      uuid.New().String(),
-		Method:  "certificate.delete",
-		Params:  []interface{}{certID},
-	}
-
-	_, err := callAndWait(conn, deleteReq)
-	if err != nil {
-		return fmt.Errorf("certificate deletion failed: %w", err)
-	}
-
-	log.Info().Msg("Successfully deleted old certificate.")
-	return nil
-}
-
-func createCertificate(conn TrueNASConnection, name, cert, key string) error {
+func createCertificate(conn TrueNASConnection, name, cert, key string) (*Certificate, error) {
 	log.Info().Str("name", name).Msg("Creating new certificate")
-	createReq := JSONRPCRequest{
-		JSONRPC: "2.0",
-		ID:      uuid.New().String(),
-		Method:  "certificate.create",
-		Params: []interface{}{map[string]interface{}{
-			"name":        name,
-			"create_type": "CERTIFICATE_CREATE_IMPORTED",
-			"certificate": cert,
-			"privatekey":  key,
-			"passphrase":  "",
-		}},
-	}
-
-	_, err := callAndWait(conn, createReq)
+	// passphrase is omitted: the API requires it to be null or non-empty.
+	result, err := call(conn, "certificate.create", map[string]interface{}{
+		"name":        name,
+		"create_type": "CERTIFICATE_CREATE_IMPORTED",
+		"certificate": cert,
+		"privatekey":  key,
+	})
 	if err != nil {
-		return fmt.Errorf("certificate creation failed: %w", err)
+		return nil, err
 	}
 
-	log.Info().Msg("Successfully created certificate on TrueNAS.")
+	var created Certificate
+	if err := json.Unmarshal(result, &created); err != nil || created.ID <= 0 {
+		return nil, fmt.Errorf("unexpected result from certificate.create: %s", filterSecrets(result))
+	}
+
+	log.Info().Int64("id", created.ID).Str("name", created.Name).Msg("Successfully created certificate on TrueNAS.")
+	return &created, nil
+}
+
+func deleteCertificate(conn TrueNASConnection, c Certificate) error {
+	log.Info().Str("name", c.Name).Int64("id", c.ID).Msg("Deleting certificate")
+	if _, err := call(conn, "certificate.delete", c.ID); err != nil {
+		return err
+	}
+	log.Info().Int64("id", c.ID).Msg("Successfully deleted certificate.")
 	return nil
 }
 
-// setUICertificate sets the UI to use the specified certificate ID
+// setUICertificate sets the UI to use the specified certificate ID. The change
+// only takes effect after a UI restart.
 func setUICertificate(conn TrueNASConnection, certID int64) error {
 	log.Info().Int64("certID", certID).Msg("Setting UI certificate")
-	updateReq := JSONRPCRequest{
-		JSONRPC: "2.0",
-		ID:      uuid.New().String(),
-		Method:  "system.general.update",
-		Params: []interface{}{map[string]interface{}{
-			"ui_certificate": certID,
-		}},
+	if _, err := call(conn, "system.general.update", map[string]interface{}{
+		"ui_certificate": certID,
+	}); err != nil {
+		return err
 	}
-
-	_, err := callAndWait(conn, updateReq)
-	if err != nil {
-		return fmt.Errorf("UI certificate update failed: %w", err)
-	}
-
 	log.Info().Msg("Successfully updated UI certificate.")
 	return nil
 }
 
-// restartUI triggers a restart of the TrueNAS web UI.
+// restartUI triggers a restart of the TrueNAS web UI (after the default 3s delay).
 func restartUI(conn TrueNASConnection) error {
 	log.Info().Msg("Requesting TrueNAS UI restart...")
-	req := JSONRPCRequest{
-		JSONRPC: "2.0",
-		ID:      uuid.New().String(),
-		Method:  "system.general.ui_restart",
-		Params:  []interface{}{},
+	if _, err := call(conn, "system.general.ui_restart"); err != nil {
+		return err
 	}
-
-	_, err := callAndWait(conn, req)
-	if err != nil {
-		return fmt.Errorf("failed to restart UI: %w", err)
-	}
-
 	log.Info().Msg("UI restart command issued successfully. It may take a minute for the UI to be available again.")
 	return nil
 }
