@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -85,26 +84,7 @@ func main() {
 }
 
 func InitLogger() {
-	consoleWriter := zerolog.NewConsoleWriter(func(w *zerolog.ConsoleWriter) {
-		w.Out = os.Stdout
-		w.TimeFormat = "2006-01-02 15:04:05"
-		w.FormatLevel = func(i interface{}) string {
-			s := fmt.Sprintf("%s", i)
-			if len(s) > 4 {
-				s = s[:4]
-			}
-			return s
-		}
-		w.FormatCaller = func(i interface{}) string {
-			s, ok := i.(string)
-			if !ok {
-				return ""
-			}
-			return filepath.Base(s)
-		}
-	})
-
-	log.Logger = log.Output(consoleWriter).With().Caller().Logger()
+	log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stdout, NoColor: true})
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 }
 
@@ -115,23 +95,30 @@ func InitLogger() {
 // certificate, even if any step fails, and no assumption is made about the
 // ID of the TrueNAS default certificate.
 func updateCertificate(conn TrueNASConnection, cert, key string) error {
-	currentCertID, err := getCurrentUICertificateID(conn)
+	if !sameLeafCertificate(cert, cert) {
+		return errors.New("certificate file does not contain a PEM certificate")
+	}
+
+	// Compare the downloaded certificate with the one TrueNAS actually serves,
+	// regardless of who imported it. Only replace it when they differ.
+	current, err := getCurrentUICertificate(conn)
 	if err != nil {
 		return fmt.Errorf("failed to get current UI certificate: %w", err)
+	}
+	if current == nil {
+		log.Info().Msg("No UI certificate configured.")
+	} else if sameLeafCertificate(current.Certificate, cert) {
+		log.Info().Int64("id", current.ID).Str("name", current.Name).
+			Msg("Active UI certificate matches the downloaded certificate, nothing to do.")
+		return nil
+	} else {
+		log.Info().Int64("id", current.ID).Str("name", current.Name).
+			Msg("Active UI certificate differs from the downloaded certificate, replacing it.")
 	}
 
 	managed, err := queryManagedCertificates(conn)
 	if err != nil {
 		return fmt.Errorf("failed to query certificates: %w", err)
-	}
-
-	// Nothing to do if the UI already uses exactly this certificate. This keeps
-	// the container start-up run from restarting the UI every time.
-	for _, c := range managed {
-		if c.ID == currentCertID && sameLeafCertificate(c.Certificate, cert) {
-			log.Info().Int64("id", c.ID).Str("name", c.Name).Msg("UI already uses this certificate, nothing to do.")
-			return nil
-		}
 	}
 
 	newName := fmt.Sprintf("%s-%s", certNamePrefix, time.Now().UTC().Format("20060102-150405"))
@@ -284,25 +271,20 @@ func call(conn TrueNASConnection, method string, params ...interface{}) (json.Ra
 	}
 }
 
-// getCurrentUICertificateID returns the ID of the current UI certificate, or -1 if none is set.
-func getCurrentUICertificateID(conn TrueNASConnection) (int64, error) {
+// getCurrentUICertificate returns the certificate the UI currently uses, or nil if none is set.
+func getCurrentUICertificate(conn TrueNASConnection) (*Certificate, error) {
 	result, err := call(conn, "system.general.config")
 	if err != nil {
-		return -1, err
+		return nil, err
 	}
 
 	var config struct {
-		UICertificate *struct {
-			ID int64 `json:"id"`
-		} `json:"ui_certificate"`
+		UICertificate *Certificate `json:"ui_certificate"`
 	}
 	if err := json.Unmarshal(result, &config); err != nil {
-		return -1, fmt.Errorf("failed to unmarshal system config: %w", err)
+		return nil, fmt.Errorf("failed to unmarshal system config: %w", err)
 	}
-	if config.UICertificate == nil {
-		return -1, nil
-	}
-	return config.UICertificate.ID, nil
+	return config.UICertificate, nil
 }
 
 // queryManagedCertificates returns all certificates whose name starts with

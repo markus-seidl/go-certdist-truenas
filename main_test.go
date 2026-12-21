@@ -54,7 +54,7 @@ func (f *fakeConn) WriteJSON(v interface{}) error {
 	case "auth.login_with_api_key":
 		reply(req.Params[0] == "good", "")
 	case "system.general.config":
-		reply(map[string]interface{}{"ui_certificate": map[string]interface{}{"id": f.uiCert}}, "")
+		reply(map[string]interface{}{"ui_certificate": f.certs[f.uiCert]}, "")
 	case "certificate.query":
 		var out []Certificate
 		for _, c := range f.certs {
@@ -172,5 +172,44 @@ func TestFilterSecretsAllKeyTypes(t *testing.T) {
 		if strings.Contains(string(filterSecrets([]byte(in))), "abc") {
 			t.Errorf("%s not redacted", typ)
 		}
+	}
+}
+
+func TestForeignActiveCertificateMatchingIsNoop(t *testing.T) {
+	f := newFake(t)
+	f.certs[5] = Certificate{ID: 5, Name: "manually-imported", Certificate: pemA}
+	f.uiCert = 5
+
+	if err := updateCertificate(f, pemA, "key"); err != nil {
+		t.Fatal(err)
+	}
+	if f.restart || f.uiCert != 5 {
+		t.Fatal("expected no changes")
+	}
+}
+
+func TestForeignActiveCertificateDifferentIsReplacedButKept(t *testing.T) {
+	f := newFake(t)
+	f.certs[5] = Certificate{ID: 5, Name: "manually-imported", Certificate: pemA}
+	f.nextID, f.uiCert = 5, 5
+
+	if err := updateCertificate(f, pemB, "key"); err != nil {
+		t.Fatal(err)
+	}
+	if f.uiCert != 6 || !f.restart {
+		t.Fatalf("ui cert = %d, restart = %v", f.uiCert, f.restart)
+	}
+	if _, ok := f.certs[5]; !ok {
+		t.Fatal("certificate not created by this tool must not be deleted")
+	}
+}
+
+func TestInvalidCertificateFileIsRejected(t *testing.T) {
+	f := newFake(t)
+	if err := updateCertificate(f, "garbage", "key"); err == nil {
+		t.Fatal("expected error")
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("no API calls expected, got %v", f.calls)
 	}
 }

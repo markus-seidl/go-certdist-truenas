@@ -11,6 +11,10 @@ Certdist "plugin" (=App) for TrueNAS, which automatically updates the certificat
   * PERSIST_DIR
     * Contains configuration and certificate files
 
+On every run (container start and daily at midnight UTC) the container fetches the certificate with certdist and then
+runs `certdist-truenas`. It compares the given certificate with the certificate TrueNAS currently uses for the web UI. If they
+differ, the certificate is imported, activated and the UI is restarted. If they match, nothing happens.
+
 Example certdist config.yml:
 
 ```yaml
@@ -21,10 +25,9 @@ age_key:
   private_key: "AGE-SECRET-KEY-1..."
 certificate:
   - domain: "example.com"
-    # this directory must match the certdist-truenas command below and also the PERSIST_DIR environment variable
+    # this directory must match the PERSIST_DIR environment variable (certdist-truenas reads fullchain.pem/privkey.pem from it)
     directory: "/config/"
-    renew_commands:
-      - "/certdist-truenas -cert /config/fullchain.pem -key /config/privkey.pem "
+    # No renew_commands needed: the container runs certdist-truenas after every certdist run.
 ```
 
 ## Installation in TrueNAS
