@@ -27,9 +27,11 @@ const (
 	// can be created and activated before the old one is removed.
 	certNamePrefix = "go-certdist"
 
-	// callTimeout bounds a single API call, including job execution time
-	// (job methods only answer once the job has finished).
-	callTimeout = 5 * time.Minute
+	// callTimeout bounds a single API call.
+	callTimeout = 1 * time.Minute
+
+	// jobTimeout bounds how long we wait for a job (certificate.create/delete) to finish.
+	jobTimeout = 5 * time.Minute
 )
 
 func main() {
@@ -271,6 +273,62 @@ func call(conn TrueNASConnection, method string, params ...interface{}) (json.Ra
 	}
 }
 
+// callJob calls a job method and waits for the job to finish, returning the
+// job's result. TrueNAS 25.10 answers a job method with the job ID right away
+// (contrary to the Jobs documentation), so we poll core.get_jobs until the
+// job finishes. If the server returns the final result directly instead of a
+// job ID, that result is returned as is.
+func callJob(conn TrueNASConnection, method string, params ...interface{}) (json.RawMessage, error) {
+	result, err := call(conn, method, params...)
+	if err != nil {
+		return nil, err
+	}
+
+	var jobID int64
+	if err := json.Unmarshal(result, &jobID); err != nil || jobID <= 0 {
+		return result, nil
+	}
+	log.Info().Str("method", method).Int64("jobID", jobID).Msg("Waiting for job to finish")
+
+	deadline := time.Now().Add(jobTimeout)
+	for {
+		jobs, err := call(conn, "core.get_jobs", []interface{}{[]interface{}{"id", "=", jobID}})
+		if err != nil {
+			return nil, fmt.Errorf("failed to query job %d: %w", jobID, err)
+		}
+		var found []Job
+		if err := json.Unmarshal(jobs, &found); err != nil {
+			return nil, fmt.Errorf("unexpected core.get_jobs result: %w", err)
+		}
+		if len(found) == 0 {
+			return nil, fmt.Errorf("job %d not found", jobID)
+		}
+
+		job := found[0]
+		switch job.State {
+		case "SUCCESS":
+			return job.Result, nil
+		case "FAILED", "ABORTED":
+			msg := job.Error
+			if msg == "" {
+				msg = job.Exception
+			}
+			if msg == "" {
+				msg = "no error message"
+			}
+			return nil, fmt.Errorf("job %d (%s) %s: %s", jobID, method, strings.ToLower(job.State), msg)
+		}
+
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for job %d (%s), last state %s", jobID, method, job.State)
+		}
+		log.Debug().Int64("jobID", jobID).Str("state", job.State).
+			Float64("progress", job.Progress.Percent).Str("description", job.Progress.Description).
+			Msg("Job still running")
+		time.Sleep(time.Second)
+	}
+}
+
 // getCurrentUICertificate returns the certificate the UI currently uses, or nil if none is set.
 func getCurrentUICertificate(conn TrueNASConnection) (*Certificate, error) {
 	result, err := call(conn, "system.general.config")
@@ -309,7 +367,7 @@ func queryManagedCertificates(conn TrueNASConnection) ([]Certificate, error) {
 func createCertificate(conn TrueNASConnection, name, cert, key string) (*Certificate, error) {
 	log.Info().Str("name", name).Msg("Creating new certificate")
 	// passphrase is omitted: the API requires it to be null or non-empty.
-	result, err := call(conn, "certificate.create", map[string]interface{}{
+	result, err := callJob(conn, "certificate.create", map[string]interface{}{
 		"name":        name,
 		"create_type": "CERTIFICATE_CREATE_IMPORTED",
 		"certificate": cert,
@@ -330,7 +388,7 @@ func createCertificate(conn TrueNASConnection, name, cert, key string) (*Certifi
 
 func deleteCertificate(conn TrueNASConnection, c Certificate) error {
 	log.Info().Str("name", c.Name).Int64("id", c.ID).Msg("Deleting certificate")
-	if _, err := call(conn, "certificate.delete", c.ID); err != nil {
+	if _, err := callJob(conn, "certificate.delete", c.ID); err != nil {
 		return err
 	}
 	log.Info().Int64("id", c.ID).Msg("Successfully deleted certificate.")
@@ -341,7 +399,7 @@ func deleteCertificate(conn TrueNASConnection, c Certificate) error {
 // only takes effect after a UI restart.
 func setUICertificate(conn TrueNASConnection, certID int64) error {
 	log.Info().Int64("certID", certID).Msg("Setting UI certificate")
-	if _, err := call(conn, "system.general.update", map[string]interface{}{
+	if _, err := callJob(conn, "system.general.update", map[string]interface{}{
 		"ui_certificate": certID,
 	}); err != nil {
 		return err

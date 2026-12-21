@@ -19,6 +19,11 @@ type fakeConn struct {
 	nextID  int64
 	inUse   map[int64]bool // certs used by other services, delete fails
 	restart bool
+	// directJobResults makes job methods answer with the final result (as the
+	// docs describe) instead of a job ID (what TrueNAS 25.10 actually does).
+	directJobResults bool
+	jobs             map[int64]Job
+	nextJobID        int64
 }
 
 func (f *fakeConn) SetReadDeadline(time.Time) error { return nil }
@@ -37,7 +42,23 @@ func (f *fakeConn) notify() {
 func (f *fakeConn) WriteJSON(v interface{}) error {
 	req := v.(JSONRPCRequest)
 	f.calls = append(f.calls, req.Method)
-	reply := func(result interface{}, errMsg string) {
+	var reply func(result interface{}, errMsg string)
+	jobReply := func(result interface{}, errMsg string) {
+		if f.directJobResults {
+			reply(result, errMsg)
+			return
+		}
+		f.nextJobID++
+		job := Job{ID: f.nextJobID, Method: req.Method, State: "SUCCESS"}
+		if errMsg != "" {
+			job.State, job.Error = "FAILED", errMsg
+		} else {
+			job.Result, _ = json.Marshal(result)
+		}
+		f.jobs[job.ID] = job
+		reply(job.ID, "")
+	}
+	reply = func(result interface{}, errMsg string) {
 		m := map[string]interface{}{"jsonrpc": "2.0", "id": req.ID}
 		if errMsg != "" {
 			m["error"] = map[string]interface{}{"code": -32001, "message": "Method call error",
@@ -68,25 +89,28 @@ func (f *fakeConn) WriteJSON(v interface{}) error {
 		f.notify()
 		data := req.Params[0].(map[string]interface{})
 		if _, ok := data["passphrase"]; ok {
-			reply(nil, "passphrase must not be empty")
+			jobReply(nil, "passphrase must not be empty")
 			return nil
 		}
 		f.nextID++
 		c := Certificate{ID: f.nextID, Name: data["name"].(string), Certificate: data["certificate"].(string)}
 		f.certs[c.ID] = c
-		reply(c, "")
+		jobReply(c, "")
 	case "certificate.delete":
 		f.notify()
 		id := req.Params[0].(int64)
 		if id == f.uiCert || f.inUse[id] {
-			reply(nil, "Certificate is being used")
+			jobReply(nil, "Certificate is being used")
 			return nil
 		}
 		delete(f.certs, id)
-		reply(true, "")
+		jobReply(true, "")
 	case "system.general.update":
 		f.uiCert = req.Params[0].(map[string]interface{})["ui_certificate"].(int64)
 		reply(map[string]interface{}{}, "")
+	case "core.get_jobs":
+		id := req.Params[0].([]interface{})[0].([]interface{})[2].(int64)
+		reply([]Job{f.jobs[id]}, "")
 	case "system.general.ui_restart":
 		f.restart = true
 		reply(nil, "")
@@ -109,7 +133,7 @@ const pemA = "-----BEGIN CERTIFICATE-----\nQUFBQQ==\n-----END CERTIFICATE-----\n
 const pemB = "-----BEGIN CERTIFICATE-----\nQkJCQg==\n-----END CERTIFICATE-----\n"
 
 func newFake(t *testing.T) *fakeConn {
-	return &fakeConn{t: t, certs: map[int64]Certificate{1: {ID: 1, Name: "truenas_default"}}, nextID: 1, uiCert: 1, inUse: map[int64]bool{}}
+	return &fakeConn{t: t, certs: map[int64]Certificate{1: {ID: 1, Name: "truenas_default"}}, nextID: 1, uiCert: 1, inUse: map[int64]bool{}, jobs: map[int64]Job{}}
 }
 
 func TestReplaceCertificateInUseByUI(t *testing.T) {
@@ -211,5 +235,28 @@ func TestInvalidCertificateFileIsRejected(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Fatalf("no API calls expected, got %v", f.calls)
+	}
+}
+
+func TestJobMethodsReturningResultDirectly(t *testing.T) {
+	f := newFake(t)
+	f.directJobResults = true
+	f.certs[7] = Certificate{ID: 7, Name: "go-certdist-old", Certificate: pemA}
+	f.nextID, f.uiCert = 7, 7
+
+	if err := updateCertificate(f, pemB, "key"); err != nil {
+		t.Fatal(err)
+	}
+	if f.uiCert != 8 || !f.restart {
+		t.Fatalf("ui cert = %d, restart = %v", f.uiCert, f.restart)
+	}
+}
+
+func TestFailedJobReturnsError(t *testing.T) {
+	f := newFake(t)
+	f.certs[1] = Certificate{ID: 1, Name: "go-certdist-x"}
+	err := deleteCertificate(f, f.certs[1])
+	if err == nil || !strings.Contains(err.Error(), "failed: Certificate is being used") {
+		t.Fatalf("got %v", err)
 	}
 }

@@ -49,3 +49,17 @@ type Certificate struct {
 	Name        string `json:"name"`
 	Certificate string `json:"certificate"`
 }
+
+// Job is the subset of a core.get_jobs entry we care about.
+type Job struct {
+	ID        int64           `json:"id"`
+	Method    string          `json:"method"`
+	State     string          `json:"state"`
+	Result    json.RawMessage `json:"result"`
+	Error     string          `json:"error"`
+	Exception string          `json:"exception"`
+	Progress  struct {
+		Percent     float64 `json:"percent"`
+		Description string  `json:"description"`
+	} `json:"progress"`
+}
