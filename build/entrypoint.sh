@@ -11,7 +11,7 @@ ls -lah "$PERSIST_DIR"
 echo "Waiting 60s for TrueNAS to start..."
 sleep 60
 
-echo "Run /exec.sh on off, in case TrueNAS wasn't running when the certificate was updated"
+echo "Run /exec.sh one off right away, in case TrueNAS wasn't running when the certificate was updated"
 
 /exec.sh
 
