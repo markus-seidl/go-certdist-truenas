@@ -10,6 +10,10 @@ Certdist "plugin" (=App) for TrueNAS, which automatically updates the certificat
   * TRUENAS_API_KEY
   * PERSIST_DIR
     * Contains configuration and certificate files
+* Optional
+  * CERTDIST_CONFIG_YAML64
+    * The certdist config.yml, base64 encoded (`base64 -w0 config.yml`). Takes precedence over `$PERSIST_DIR/config.yml`.
+      Certificates are still written to the `directory` set in the config, which must match PERSIST_DIR.
 
 On every run (container start and daily at midnight UTC) the container fetches the certificate with certdist and then
 runs `certdist-truenas`. It compares the given certificate with the certificate TrueNAS currently uses for the web UI. If they
