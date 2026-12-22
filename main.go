@@ -111,7 +111,15 @@ func updateCertificate(conn TrueNASConnection, cert, key string) error {
 		log.Info().Msg("No UI certificate configured.")
 	} else if sameLeafCertificate(current.Certificate, cert) {
 		log.Info().Int64("id", current.ID).Str("name", current.Name).
-			Msg("Active UI certificate matches the downloaded certificate, nothing to do.")
+			Msg("Active UI certificate matches the downloaded certificate, UI is up to date.")
+		// Catch up on apps/old certificates a previous run could not switch or delete.
+		if strings.HasPrefix(current.Name, certNamePrefix) {
+			managed, err := queryManagedCertificates(conn)
+			if err != nil {
+				return fmt.Errorf("failed to query certificates: %w", err)
+			}
+			switchAppsAndDeleteOld(conn, managed, current.ID)
+		}
 		return nil
 	} else {
 		log.Info().Int64("id", current.ID).Str("name", current.Name).
@@ -137,17 +145,7 @@ func updateCertificate(conn TrueNASConnection, cert, key string) error {
 		return fmt.Errorf("failed to set UI certificate: %w", err)
 	}
 
-	// Remove older certificates created by this tool. Failure is not fatal:
-	// the certificate may still be used by another service (FTP, S3, apps, ...).
-	for _, c := range managed {
-		if c.ID == newCert.ID {
-			continue
-		}
-		if err := deleteCertificate(conn, c); err != nil {
-			log.Warn().Err(err).Int64("id", c.ID).Str("name", c.Name).
-				Msg("Could not delete old certificate (still in use by another service?), leaving it in place")
-		}
-	}
+	switchAppsAndDeleteOld(conn, managed, newCert.ID)
 
 	// Must be last: the restart aborts all HTTP connections, including ours
 	// when connected through the web UI.
@@ -157,6 +155,34 @@ func updateCertificate(conn TrueNASConnection, cert, key string) error {
 
 	log.Info().Msg("Certificate update process completed successfully.")
 	return nil
+}
+
+// switchAppsAndDeleteOld moves catalog apps from older managed certificates
+// to activeID and then deletes the older certificates. Apps are switched
+// first, as TrueNAS refuses to delete certificates that are in use. Failures
+// are logged, not returned, and retried on the next run.
+func switchAppsAndDeleteOld(conn TrueNASConnection, managed []Certificate, activeID int64) {
+	var old []Certificate
+	oldIDs := map[int64]bool{}
+	for _, c := range managed {
+		if c.ID != activeID {
+			old = append(old, c)
+			oldIDs[c.ID] = true
+		}
+	}
+	if len(old) == 0 {
+		return
+	}
+
+	updateApps(conn, oldIDs, activeID)
+	updateFTP(conn, oldIDs, activeID)
+
+	for _, c := range old {
+		if err := deleteCertificate(conn, c); err != nil {
+			log.Warn().Err(err).Int64("id", c.ID).Str("name", c.Name).
+				Msg("Could not delete old certificate (still in use by another service or a stopped app?), leaving it in place")
+		}
+	}
 }
 
 // sameLeafCertificate compares the first certificate of two PEM bundles.
@@ -416,4 +442,123 @@ func restartUI(conn TrueNASConnection) error {
 	}
 	log.Info().Msg("UI restart command issued successfully. It may take a minute for the UI to be available again.")
 	return nil
+}
+
+// updateFTP switches the FTP service's TLS certificate to newID if it uses one
+// of oldIDs. Errors are logged, not returned, and retried on the next run.
+func updateFTP(conn TrueNASConnection, oldIDs map[int64]bool, newID int64) {
+	result, err := call(conn, "ftp.config")
+	if err != nil {
+		log.Warn().Err(err).Msg("Could not read FTP configuration, not updating FTP certificate")
+		return
+	}
+	var config struct {
+		SSLTLSCertificate *int64 `json:"ssltls_certificate"`
+	}
+	if err := json.Unmarshal(result, &config); err != nil {
+		log.Warn().Err(err).Msg("Unexpected ftp.config result, not updating FTP certificate")
+		return
+	}
+	if config.SSLTLSCertificate == nil || !oldIDs[*config.SSLTLSCertificate] {
+		return
+	}
+
+	log.Info().Int64("certID", newID).Msg("Switching FTP service to new certificate")
+	if _, err := callJob(conn, "ftp.update", map[string]interface{}{"ssltls_certificate": newID}); err != nil {
+		log.Warn().Err(err).Msg("Failed to switch FTP service to new certificate")
+		return
+	}
+	log.Info().Msg("Successfully switched FTP service to new certificate.")
+}
+
+// App is the subset of an app.query entry we care about.
+type App struct {
+	Name      string                 `json:"name"`
+	State     string                 `json:"state"`
+	CustomApp bool                   `json:"custom_app"`
+	Config    map[string]interface{} `json:"config"`
+}
+
+// updateApps switches every catalog app that uses one of oldIDs to newID.
+// Catalog apps keep the selected certificate in a "certificate_id" value
+// (usually network.certificate_id). Custom (docker compose) apps cannot
+// reference TrueNAS certificates and are skipped. Errors are logged, not
+// returned: the UI certificate has already been switched at this point.
+func updateApps(conn TrueNASConnection, oldIDs map[int64]bool, newID int64) {
+	if len(oldIDs) == 0 {
+		return
+	}
+
+	result, err := call(conn, "app.query", []interface{}{},
+		map[string]interface{}{"extra": map[string]interface{}{"retrieve_config": true}})
+	if err != nil {
+		log.Warn().Err(err).Msg("Could not query apps, not updating app certificates")
+		return
+	}
+	var apps []App
+	if err := json.Unmarshal(result, &apps); err != nil {
+		log.Warn().Err(err).Msg("Unexpected app.query result, not updating app certificates")
+		return
+	}
+
+	for _, app := range apps {
+		if app.CustomApp {
+			continue
+		}
+
+		// Send whole top-level sections (e.g. "network") so the update is
+		// correct whether TrueNAS merges values shallowly or deeply.
+		changed := map[string]interface{}{}
+		for key, section := range app.Config {
+			if strings.HasPrefix(key, "ix_") { // internal values managed by TrueNAS
+				continue
+			}
+			if replaceCertificateIDs(section, oldIDs, newID) {
+				changed[key] = section
+			}
+		}
+		if len(changed) == 0 {
+			continue
+		}
+
+		if app.State == "STOPPED" {
+			// app.update redeploys the app, which would start it.
+			log.Warn().Str("app", app.Name).
+				Msg("App uses an old certificate but is stopped, not updating it (it keeps the old certificate)")
+			continue
+		}
+
+		log.Info().Str("app", app.Name).Int64("certID", newID).Msg("Switching app to new certificate (app will be redeployed)")
+		if _, err := callJob(conn, "app.update", app.Name, map[string]interface{}{"values": changed}); err != nil {
+			log.Warn().Err(err).Str("app", app.Name).Msg("Failed to switch app to new certificate")
+			continue
+		}
+		log.Info().Str("app", app.Name).Msg("Successfully switched app to new certificate.")
+	}
+}
+
+// replaceCertificateIDs walks v and replaces every "certificate_id" value
+// found in oldIDs with newID, in place. Returns true if anything changed.
+func replaceCertificateIDs(v interface{}, oldIDs map[int64]bool, newID int64) bool {
+	changed := false
+	switch t := v.(type) {
+	case map[string]interface{}:
+		for k, child := range t {
+			if id, ok := child.(float64); ok && k == "certificate_id" && oldIDs[int64(id)] {
+				t[k] = newID
+				changed = true
+				continue
+			}
+			if replaceCertificateIDs(child, oldIDs, newID) {
+				changed = true
+			}
+		}
+	case []interface{}:
+		for _, child := range t {
+			if replaceCertificateIDs(child, oldIDs, newID) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }

@@ -15,6 +15,14 @@ On every run (container start and daily at midnight UTC) the container fetches t
 runs `certdist-truenas`. It compares the given certificate with the certificate TrueNAS currently uses for the web UI. If they
 differ, the certificate is imported, activated and the UI is restarted. If they match, nothing happens.
 
+Apps installed from the TrueNAS catalog that use a certificate imported by this tool (named `go-certdist-*`) are
+switched to the new certificate as well, which redeploys them. To use it in an app, select the current
+`go-certdist-*` certificate in the app's settings once; later renewals follow automatically. Stopped apps are not
+changed (an update would start them), and custom (docker compose) apps cannot use TrueNAS certificates.
+
+The same applies to the FTP service: if its TLS certificate is a `go-certdist-*` certificate, it is switched to the new
+one.
+
 Example certdist config.yml:
 
 ```yaml

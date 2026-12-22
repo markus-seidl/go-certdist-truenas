@@ -24,6 +24,10 @@ type fakeConn struct {
 	directJobResults bool
 	jobs             map[int64]Job
 	nextJobID        int64
+	ftpCert          *int64
+	ftpFails         bool
+	apps             []App
+	appUpdates       map[string]map[string]interface{}
 }
 
 func (f *fakeConn) SetReadDeadline(time.Time) error { return nil }
@@ -99,7 +103,7 @@ func (f *fakeConn) WriteJSON(v interface{}) error {
 	case "certificate.delete":
 		f.notify()
 		id := req.Params[0].(int64)
-		if id == f.uiCert || f.inUse[id] {
+		if id == f.uiCert || f.inUse[id] || f.appUses(id) || (f.ftpCert != nil && *f.ftpCert == id) {
 			jobReply(nil, "Certificate is being used")
 			return nil
 		}
@@ -111,6 +115,34 @@ func (f *fakeConn) WriteJSON(v interface{}) error {
 	case "core.get_jobs":
 		id := req.Params[0].([]interface{})[0].([]interface{})[2].(int64)
 		reply([]Job{f.jobs[id]}, "")
+	case "ftp.config":
+		reply(map[string]interface{}{"id": 1, "tls": f.ftpCert != nil, "ssltls_certificate": f.ftpCert}, "")
+	case "ftp.update":
+		if f.ftpFails {
+			reply(nil, "FTP validation failed")
+			return nil
+		}
+		id := req.Params[0].(map[string]interface{})["ssltls_certificate"].(int64)
+		f.ftpCert = &id
+		reply(map[string]interface{}{"id": 1, "ssltls_certificate": id}, "")
+	case "app.query":
+		reply(f.apps, "")
+	case "app.update":
+		name := req.Params[0].(string)
+		values := req.Params[1].(map[string]interface{})["values"].(map[string]interface{})
+		// Round-trip through JSON like the real server would see it.
+		b, _ := json.Marshal(values)
+		var decoded map[string]interface{}
+		_ = json.Unmarshal(b, &decoded)
+		f.appUpdates[name] = decoded
+		for i := range f.apps {
+			if f.apps[i].Name == name {
+				for k, v := range decoded {
+					f.apps[i].Config[k] = v
+				}
+			}
+		}
+		jobReply(map[string]interface{}{"name": name}, "")
 	case "system.general.ui_restart":
 		f.restart = true
 		reply(nil, "")
@@ -133,7 +165,7 @@ const pemA = "-----BEGIN CERTIFICATE-----\nQUFBQQ==\n-----END CERTIFICATE-----\n
 const pemB = "-----BEGIN CERTIFICATE-----\nQkJCQg==\n-----END CERTIFICATE-----\n"
 
 func newFake(t *testing.T) *fakeConn {
-	return &fakeConn{t: t, certs: map[int64]Certificate{1: {ID: 1, Name: "truenas_default"}}, nextID: 1, uiCert: 1, inUse: map[int64]bool{}, jobs: map[int64]Job{}}
+	return &fakeConn{t: t, certs: map[int64]Certificate{1: {ID: 1, Name: "truenas_default"}}, nextID: 1, uiCert: 1, inUse: map[int64]bool{}, jobs: map[int64]Job{}, appUpdates: map[string]map[string]interface{}{}}
 }
 
 func TestReplaceCertificateInUseByUI(t *testing.T) {
@@ -258,5 +290,181 @@ func TestFailedJobReturnsError(t *testing.T) {
 	err := deleteCertificate(f, f.certs[1])
 	if err == nil || !strings.Contains(err.Error(), "failed: Certificate is being used") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func (f *fakeConn) appUses(id int64) bool {
+	var found bool
+	var walk func(v interface{})
+	walk = func(v interface{}) {
+		switch t := v.(type) {
+		case map[string]interface{}:
+			for k, c := range t {
+				if n, ok := c.(float64); ok && k == "certificate_id" && int64(n) == id {
+					found = true
+				}
+				walk(c)
+			}
+		case []interface{}:
+			for _, c := range t {
+				walk(c)
+			}
+		}
+	}
+	for _, a := range f.apps {
+		walk(a.Config)
+	}
+	return found
+}
+
+func appConfig(certID int64) map[string]interface{} {
+	var m map[string]interface{}
+	_ = json.Unmarshal([]byte(fmt.Sprintf(
+		`{"network":{"web_port":{"port_number":30027},"certificate_id":%d},"ix_certificates":{"%d":{}}}`,
+		certID, certID)), &m)
+	return m
+}
+
+func TestAppsUsingOldCertificateAreSwitched(t *testing.T) {
+	f := newFake(t)
+	f.certs[7] = Certificate{ID: 7, Name: "go-certdist-old", Certificate: pemA}
+	f.nextID, f.uiCert = 7, 7
+	f.apps = []App{
+		{Name: "nextcloud", State: "RUNNING", Config: appConfig(7)},
+		{Name: "stopped", State: "STOPPED", Config: appConfig(7)},
+		{Name: "other-cert", State: "RUNNING", Config: appConfig(1)},
+		{Name: "custom", State: "RUNNING", CustomApp: true, Config: appConfig(7)},
+	}
+
+	if err := updateCertificate(f, pemB, "key"); err != nil {
+		t.Fatal(err)
+	}
+
+	upd, ok := f.appUpdates["nextcloud"]
+	if !ok {
+		t.Fatal("nextcloud not updated")
+	}
+	network := upd["network"].(map[string]interface{})
+	if network["certificate_id"].(float64) != 8 {
+		t.Fatalf("certificate_id = %v", network["certificate_id"])
+	}
+	if network["web_port"] == nil {
+		t.Fatal("other values of the section must be sent along")
+	}
+	if _, ok := upd["ix_certificates"]; ok {
+		t.Fatal("internal ix_ values must not be sent")
+	}
+	for _, name := range []string{"stopped", "other-cert", "custom"} {
+		if _, ok := f.appUpdates[name]; ok {
+			t.Fatalf("%s must not be updated", name)
+		}
+	}
+	// Old cert is still used by the stopped app, so it must be kept.
+	if _, ok := f.certs[7]; !ok {
+		t.Fatal("old certificate still in use must not be deleted")
+	}
+}
+
+func TestOldCertificateDeletedAfterAppSwitch(t *testing.T) {
+	f := newFake(t)
+	f.certs[7] = Certificate{ID: 7, Name: "go-certdist-old", Certificate: pemA}
+	f.nextID, f.uiCert = 7, 7
+	f.apps = []App{{Name: "nextcloud", State: "RUNNING", Config: appConfig(7)}}
+
+	if err := updateCertificate(f, pemB, "key"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.certs[7]; ok {
+		t.Fatal("old certificate should be deleted once no app uses it")
+	}
+}
+
+func TestUpToDateRunCatchesUpApps(t *testing.T) {
+	f := newFake(t)
+	// A previous run switched the UI to cert 8 but failed to switch the app.
+	f.certs[7] = Certificate{ID: 7, Name: "go-certdist-old", Certificate: pemA}
+	f.certs[8] = Certificate{ID: 8, Name: "go-certdist-new", Certificate: pemB}
+	f.uiCert = 8
+	f.apps = []App{{Name: "nextcloud", State: "RUNNING", Config: appConfig(7)}}
+
+	if err := updateCertificate(f, pemB, "key"); err != nil {
+		t.Fatal(err)
+	}
+	if f.restart {
+		t.Fatal("UI must not be restarted when it is up to date")
+	}
+	if _, ok := f.appUpdates["nextcloud"]; !ok {
+		t.Fatal("app not switched")
+	}
+	if _, ok := f.certs[7]; ok {
+		t.Fatal("old certificate not deleted")
+	}
+}
+
+func int64p(v int64) *int64 { return &v }
+
+func TestFTPUsingOldCertificateIsSwitched(t *testing.T) {
+	f := newFake(t)
+	f.certs[7] = Certificate{ID: 7, Name: "go-certdist-old", Certificate: pemA}
+	f.nextID, f.uiCert = 7, 7
+	f.ftpCert = int64p(7)
+
+	if err := updateCertificate(f, pemB, "key"); err != nil {
+		t.Fatal(err)
+	}
+	if *f.ftpCert != 8 {
+		t.Fatalf("ftp cert = %d", *f.ftpCert)
+	}
+	if _, ok := f.certs[7]; ok {
+		t.Fatal("old certificate not deleted")
+	}
+}
+
+func TestFTPUsingOtherCertificateIsUntouched(t *testing.T) {
+	f := newFake(t)
+	f.certs[7] = Certificate{ID: 7, Name: "go-certdist-old", Certificate: pemA}
+	f.nextID, f.uiCert = 7, 7
+	f.ftpCert = int64p(1)
+
+	if err := updateCertificate(f, pemB, "key"); err != nil {
+		t.Fatal(err)
+	}
+	if *f.ftpCert != 1 {
+		t.Fatalf("ftp cert = %d", *f.ftpCert)
+	}
+	for _, m := range f.calls {
+		if m == "ftp.update" {
+			t.Fatal("ftp.update must not be called")
+		}
+	}
+}
+
+func TestFTPFailureIsRetriedOnNextRun(t *testing.T) {
+	f := newFake(t)
+	f.certs[7] = Certificate{ID: 7, Name: "go-certdist-old", Certificate: pemA}
+	f.nextID, f.uiCert = 7, 7
+	f.ftpCert = int64p(7)
+	f.ftpFails = true
+
+	if err := updateCertificate(f, pemB, "key"); err != nil {
+		t.Fatal(err)
+	}
+	if *f.ftpCert != 7 {
+		t.Fatal("ftp should still use the old certificate")
+	}
+	if _, ok := f.certs[7]; !ok {
+		t.Fatal("old certificate in use by FTP must be kept")
+	}
+
+	// Next run: UI is up to date, FTP update now succeeds.
+	f.ftpFails, f.restart = false, false
+	if err := updateCertificate(f, pemB, "key"); err != nil {
+		t.Fatal(err)
+	}
+	if *f.ftpCert != 8 || f.restart {
+		t.Fatalf("ftp cert = %d, restart = %v", *f.ftpCert, f.restart)
+	}
+	if _, ok := f.certs[7]; ok {
+		t.Fatal("old certificate not deleted on retry")
 	}
 }
