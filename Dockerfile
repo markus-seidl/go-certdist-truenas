@@ -1,4 +1,4 @@
-FROM ghcr.io/markus-seidl/go-certdist:latest
+FROM ghcr.io/markus-seidl/go-certdist:1.1.7
 
 ARG TARGETPLATFORM
 
